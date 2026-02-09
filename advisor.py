@@ -1,8 +1,9 @@
 """
 Vector Index Advisor
 ====================
-Orchestrator that connects the index decision engine (rule-based elimination)
-with the base config decision engine (heuristic parameter generation).
+Orchestrator for the index decision engine (rule-based elimination with
+tally scoring).  The base config / heuristic engine will be plugged in
+once it is rebuilt.
 
 Run:  python advisor.py
 """
@@ -12,63 +13,28 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT / "index_decision_engine"))
-sys.path.insert(0, str(ROOT / "base_config_decision_engine"))
 
 from index_rule_engine import load_rules, apply_rules, print_tally_report  # noqa: E402
-from heuristic_engine import synthesize_base_config                        # noqa: E402
 
 
 def advise(ctx, rules_path=None):
     """
-    End-to-end advisor pipeline.
-
-    1. Runs the rule engine — every rule fires (no early exit), building
-       an elimination tally per index type.
-    2. The index(es) with the fewest elimination votes are the winners.
-    3. Generates a base configuration for each winning candidate.
+    Run the rule engine — every rule fires (no early exit), building
+    an elimination tally per index type.  The index(es) with the fewest
+    elimination votes are the winners.
 
     Returns:
         tally       – dict {index_type: [rule_ids that eliminated it]}
         winners     – set of index types with the minimum elimination count
         fired_rules – flat list of all rule IDs that fired
-        configs     – dict mapping each winner to its heuristic config
     """
     if rules_path is None:
         rules_path = ROOT / "index_decision_engine" / "index_rules.json"
 
-    # Step 1 — Index type selection (rule engine with tally)
     rules = load_rules(rules_path)
     tally, winners, fired_rules = apply_rules(ctx, rules)
 
-    # Step 2 — Base config generation (heuristic engine) for winners only
-    configs = {}
-    for index_type in sorted(winners):
-        configs[index_type] = synthesize_base_config(ctx, index_type)
-
-    return tally, winners, fired_rules, configs
-
-
-# ------------------------------------------------------------------
-# Pretty-print helper
-# ------------------------------------------------------------------
-
-def _print_config_report(configs):
-    """Print heuristic configs for winning candidates."""
-    sep = "=" * 65
-
-    print(sep)
-    print("  BASE CONFIGURATION  (heuristic engine)")
-    print(sep)
-    for idx_type, config in configs.items():
-        print(f"\n  [{idx_type}]")
-        for k, v in config.items():
-            if isinstance(v, dict):
-                print(f"    {k}:")
-                for sub_k, sub_v in v.items():
-                    print(f"      {sub_k:23s}: {sub_v}")
-            else:
-                print(f"    {k:25s}: {v}")
-    print()
+    return tally, winners, fired_rules
 
 
 # ------------------------------------------------------------------
@@ -76,10 +42,9 @@ def _print_config_report(configs):
 # ------------------------------------------------------------------
 
 def _run(label, ctx):
-    """Run advisor for a single scenario and print full report."""
-    tally, winners, fired_rules, configs = advise(ctx)
+    """Run advisor for a single scenario and print the tally report."""
+    tally, winners, fired_rules = advise(ctx)
     print_tally_report(label, tally, winners, fired_rules)
-    _print_config_report(configs)
 
 
 def main():
