@@ -1,0 +1,395 @@
+﻿Use Case Considered : Ecommerce Personalization & Semantic Search
+1. Business Context
+We are building an ecommerce platform that supports:
+* Semantic product search based on natural language queries
+* Personalized product recommendations for users
+The platform operates at scale and needs to balance:
+* Low-latency retrieval
+* High recall for semantic similarity
+* Clean data modeling for future extensibility
+
+
+2. Dataset Overview (The data in this case)
+Data belongs primarily to the following logical entities:
+1. Products
+   * Structured metadata (title, category, brand, price, attributes)
+   * Descriptive text (product description)
+2. Users
+   * Identified by a unique user ID
+   * No direct textual profile data
+3. Reviews
+   * Authored by users
+   * Each review references a single product via product_id
+   * Reviews act as an interaction signal between users and products
+
+
+With respect to embeddings, we will have:
+* Product Embeddings, from product owned information. 
+* User Embeddings, based out of their interactions i.e the reviews they gave on the products.
+
+
+  
+
+  
+
+3. Data Scale and Load Characteristics
+Dataset Size
+* Product vectors:
+   * ~40–50 million unique products
+* Review-derived text corpus:
+   * 500+ million reviews
+Depending on aggregation strategy, the total number of stored vectors ranges from:
+* Hundreds of millions (product-level aggregation)
+* To over a billion vectors (review- or time-window-level representations)
+Growth Expectations
+* Continuous ingestion of new reviews
+* Steady growth in product catalog
+* Periodic regeneration of vectors when embedding models are updated
+Read / Write Profile
+* Predominantly read-heavy workload
+* Continuous low-latency writes for:
+   * New reviews
+   * Updated product representations
+* Deletes are infrequent but supported
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+4. Query Patterns
+Our vector index requirements are driven by two primary query types.
+
+
+4.1 Query Type 1: Semantic Product Search
+Scenario:
+A user enters a free-form natural language query (e.g., "lightweight headphones for travel").
+Query flow:
+1. Convert query text to an embedding
+2. Perform vector similarity search against product embeddings
+3. Apply structured filters (category, price, availability)
+4. Return top-k matching products
+Conceptual query intent:
+Find products most similar to query_embedding
+Ordered by vector similarity
+With optional attribute-based filtering
+This query is:
+* High frequency
+* Latency-sensitive
+* Stateless
+4.2 Query Type 2: Personalized Recommendations
+Scenario:
+A user opens the homepage or recommendation feed.
+Query flow:
+1. Fetch the user document
+2. Extract the stored user embedding
+3. Perform vector similarity search against product embeddings
+4. Apply business constraints (availability, region)
+5. Return top-k recommended products
+Conceptual query intent:
+Find products most similar to user_embedding
+Ordered by vector similarity
+With business filters applied
+This query:
+* Is personalized
+* Reuses the same product vector index
+* Typically retrieves a larger candidate set
+4.3 Query Type 3: Category-First Browsing with Semantic Refinement
+Scenario
+A user does not start with a free-form search query. Instead, they navigate through the site’s hierarchical catalog structure, in the form of Tiles that are displayed o lets say amazon for example:
+* Clicks Men → Apparel → T-Shirts
+
+* Applies filters like Color = Red, Price Range, Brand
+4.4 Query Characteristics
+   * Typical top-k values: 50–200
+   * Queries executed synchronously in user-facing request paths
+   * Vector similarity often serves as the first-stage candidate retrieval mechanism
+Hybrid Queries
+Vector similarity search is combined with structured filters such as:
+   * Product availability
+   * Category constraints
+   * Price ranges
+   * Regional eligibility
+Filtering may occur both before and after vector similarity search, depending on query type.
+Traffic Profile
+   * Sustained high query volume throughout the day
+   * Peak traffic during promotional events
+   * High concurrency with strict tail-latency requirement
+5. Performance and Quality Requirements
+5.1 Latency Targets
+   * p50 latency: tens of milliseconds
+   * p95 latency: under 100 ms
+   * p99 latency: tightly bounded to preserve user experience
+5.2 Quality Requirements
+   * Good recall is critical to avoid missing relevant products
+   * Controlled accuracy degradation is acceptable when it significantly reduces cost or improves system stability
+The platform prioritizes predictable performance over absolute maximum recall.
+5.3 Operational Constraints
+   * The system must operate continuously without planned downtime
+   * Index updates and rebuilds must be possible online
+   * Operational complexity must remain manageable by a small platform engineering team
+Configurations are expected to evolve gradually as scale and query volume increase.
+6. Vector Index Implications
+Based on the above query patterns:
+   * Vector indexes are required only on the products collection
+   * A single product vector index should support:
+   * Text-driven semantic search
+   * User-driven recommendations
+   * User documents do not require vector indexes at this stage
+We expect to tune:
+   * Recall vs latency trade-offs
+   * ANN index type and configuration
+   * Hybrid filtering performance
+SOLUTION
+
+
+1. Requirements and their impact
+
+Requirement
+	Why it matters
+	Very high QPS
+	Search and feed traffic
+	Low p95 / p99
+	Direct UX & revenue impact
+	Frequent updates
+	New reviews, product refreshes
+	Large scale
+	100M –1B+ vectors
+	Moderate filters(but depends on the type of query - there are major 3 types of query that user might want)
+	Category, availability, price
+	Predictable performance
+	Prefer stability over max recall
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+2. Selectivity 
+
+
+Selectivity of query
+	Recommended index
+	High (>20–30%)
+	Hyperscale Vector Index
+	Low (<20%)
+	Composite Vector Index
+	
+
+Reason:
+   * Hyperscale performs global ANN + optional tag filtering
+
+   * Composite reduces the search space before ANN using GSI
+
+This distinction drives all three query-type decisions.
+
+
+3. Query Type 1: Semantic Product Search (Search Bar)
+Characteristics
+      * Free-form natural language input
+      * No mandatory structured filter
+      * High QPS, stateless
+      * Global product discovery
+      * Selectivity: Very high (entire catalog)
+Chosen Index -> Hyperscale Vector Index
+Reasoning
+      * The query intent is unknown upfront
+      * Category, brand, price filters may or may not be present
+      * Running GSI first would not reduce enough data consistently
+      * Hyperscale gives:
+      * Stable p95/p99
+      * High recall
+      * Simple query shape
+
+Embedding Strategy
+Product embeddings built from:
+         * title
+         * description
+         * main_category
+Query embedding is derived from user input text.
+Index Role
+         * ANN over full product corpus
+         * Labels - availability , region , price 
+         * Structured filters applied post-ANN or as labels
+
+
+
+
+
+
+
+
+
+4. Query Type 2: Personalized Recommendations
+Characteristics
+            * User embedding as query vector
+            * Reuses same product corpus
+            * Larger candidate sets (top-K = 100–200)
+            * Very high QPS (homepage/feed)
+            * Selectivity: Very high
+
+Chosen Index
+Hyperscale Vector Index
+Reasoning
+               * No strong scalar predicate to reduce dataset
+               * GSI would add overhead without meaningful pruning
+               * Hyperscale handles:
+               * Repeated queries
+               * Concurrent reads
+               * Continuous vector updates
+
+User Embedding Design Decision
+Aggregate user embedding (recommended):
+                  * Combine embeddings of interacted products
+                  * Produces a stable preference vector
+                  * Single ANN query per request
+5. Query Type 3: Category-First Browsing with Semantic Refinement
+Characteristics
+                  * User explicitly selects category
+                  * Optional filters: price, type, brand
+                  * Personalization still required
+                  * Selectivity: Low to moderate
+Chosen Index
+Composite Vector Index - As the tiles of the categories will be shown to the user at the main home page where the user can select the exact required category.
+Reasoning
+                  * Category is a hard constraint
+                  * GSI drastically reduces search space
+                  * ANN runs only on relevant subset
+                  * Improves latency and CPU efficiency
+
+GSI Fields (Initial, Minimal)
+                     * category (or leaf_category)
+Optional (Incremental)
+                     * product_type
+                     * price_bucket
+                     * availability
+
+Index Role
+                        1. GSI filters products by category (and optional attributes)
+                        2. Vector similarity ranks remaining products using:
+                        * User embedding
+                        * Or query embedding if present
+
+This aligns intent (category) with taste (vector).
+
+
+
+
+SLA Mapping to Vector Tunables
+Common Tunables (Across Indexes)
+
+
+Parameter
+	Tradeoff
+	Reasoning
+	Quantization (SQ8/PQ)
+	Recall vs memory
+	Acceptable recall loss for scale
+	nlist (centroids)
+	CPU vs IO
+	Lower density improves latency
+	nprobe
+	Recall vs latency
+	Tuned per SLA tier
+	Reranking
+	Accuracy vs speed
+	Enabled for top-K only
+	Train list
+	Recall vs build time
+	Capped for operability
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Base Configuration 
+Hyperscale Vector Index (Query Type 1 & 2)
+                           * Similarity: Cosine
+
+                           * Quantization: Enabled
+
+                           * nlist: 32K → 64K+
+
+                           * nprobe: 8–16
+
+                           * Train list: 1–10%, capped at 1M
+
+                           * Partition by hash: product_id
+
+                           * Reranking: Enabled
+
+Composite Vector Index (Query Type 3)
+                              * GSI on: category
+
+                              * Optional GSI fields added incrementally
+
+                              * Same vector parameters as hyperscale
+
+                              * Partition elimination via WHERE clause where applicable

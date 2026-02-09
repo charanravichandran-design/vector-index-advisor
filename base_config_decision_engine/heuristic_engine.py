@@ -206,6 +206,29 @@ def synthesize_search_config(ctx, h):
 
 
 # ------------------------------------------
+# Hybrid config  (hyperscale + search)
+# ------------------------------------------
+
+def synthesize_hybrid_config(ctx, h):
+    """
+    Config for hybrid deployment: hyperscale for vectors, search for FTS.
+
+    FTS (text search) scales to billions natively on the search index.
+    Vector search at scale is handled by the hyperscale index.
+    This combination avoids pushing vector load onto an index
+    (search) that wasn't designed to handle it at billion-scale,
+    while preserving full FTS / geospatial capabilities.
+    """
+    vector_part = synthesize_hyperscale_config(ctx, h)
+    fts_part = synthesize_search_config(ctx, h)
+    return {
+        "index_type": "hybrid (hyperscale + search)",
+        "vector_component": vector_part,
+        "fts_component": fts_part,
+    }
+
+
+# ------------------------------------------
 # Dispatch & public API
 # ------------------------------------------
 
@@ -213,6 +236,7 @@ _CONFIG_DISPATCH = {
     "hyperscale": synthesize_hyperscale_config,
     "composite": synthesize_composite_config,
     "search": synthesize_search_config,
+    "hybrid": synthesize_hybrid_config,
 }
 
 
@@ -222,7 +246,7 @@ def synthesize_base_config(ctx, index_type):
 
     Args:
         ctx:        Raw input context dictionary.
-        index_type: One of "hyperscale", "composite", "search".
+        index_type: One of "hyperscale", "composite", "search", "hybrid".
 
     Returns:
         dict with index-type-specific configuration parameters.
