@@ -1,0 +1,21 @@
+A sample ctx :
+
+{
+  "num_documents": 8500000,
+  "embedding_dim": 768,
+  "similarity_metric": "cosine",
+
+  "needs_semantic_search": true,
+  "needs_text_search": true,
+
+  "filters_required": true,
+  "selectivity": 0.12,
+  "filter_selectivity_band": "low",
+
+  "recall_priority": "high",
+  "update_rate_per_sec": 25,
+  "query_rate_qps": 300,
+
+  "latency_slo_p50_ms": 40,
+  "latency_slo_p95_ms": 120,
+}

@@ -1,0 +1,145 @@
+{
+  "rules": [
+
+    {
+      "id": "eliminate_search_over_100m_docs",
+      "description": "Search vector index does not scale beyond 100M documents",
+      "condition": {
+        "field": "num_documents",
+        "operator": ">",
+        "value": 100000000
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "search"
+      }
+    },
+
+    {
+      "id": "pure_vector_no_composite",
+      "description": "Composite index unnecessary for pure vector workloads",
+      "condition": {
+        "field": "semantic_only",
+        "operator": "==",
+        "value": true
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "composite"
+      }
+    },
+
+    {
+      "id": "no_text_search_remove_search",
+      "description": "Search index not required if no text-based search is needed",
+      "condition": {
+        "field": "needs_text_search",
+        "operator": "==",
+        "value": false
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "search"
+      }
+    },
+
+    {
+      "id": "semantic_text_small_scale_remove_hyperscale",
+      "description": "Hyperscale inefficient for semantic + text workloads under 10M docs",
+      "condition": {
+        "field": "num_documents",
+        "operator": "<=",
+        "value": 10000000
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "hyperscale"
+      }
+    },
+
+    {
+      "id": "filters_low_selectivity_remove_hyperscale",
+      "description": "Hyperscale underperforms with filters at low selectivity",
+      "condition": {
+        "field": "filter_selectivity_band",
+        "operator": "==",
+        "value": "low"
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "hyperscale"
+      }
+    },
+
+    {
+      "id": "filters_high_selectivity_remove_composite",
+      "description": "Composite index inefficient for highly selective filtered queries",
+      "condition": {
+        "field": "filter_selectivity_band",
+        "operator": "==",
+        "value": "high"
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "composite"
+      }
+    },
+
+    {
+      "id": "high_qps_remove_search",
+      "description": "Search index struggles at very high query rates",
+      "condition": {
+        "field": "query_rate_qps",
+        "operator": ">",
+        "value": 1000
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "search"
+      }
+    },
+
+    {
+      "id": "high_update_rate_remove_search",
+      "description": "Search index unsuitable for high update frequency",
+      "condition": {
+        "field": "update_rate_per_sec",
+        "operator": ">",
+        "value": 100
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "search"
+      }
+    },
+
+    {
+      "id": "strict_latency_remove_composite",
+      "description": "Composite index may violate tight P95 latency SLOs",
+      "condition": {
+        "field": "latency_slo_p95_ms",
+        "operator": "<",
+        "value": 50
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "composite"
+      }
+    },
+
+    {
+      "id": "low_recall_priority_remove_hyperscale",
+      "description": "Hyperscale is unnecessary when recall priority is low",
+      "condition": {
+        "field": "recall_priority",
+        "operator": "==",
+        "value": "low"
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "hyperscale"
+      }
+    }
+
+  ]
+}
