@@ -175,52 +175,6 @@ def main():
         "latency_slo_p95_ms": 100,
     })
 
-    # Scenario 2 — Migration guard: small now, big projected, needs FTS
-    # Expected outcome: hybrid (search eliminated by migration guard)
-    _run_scenario("Migration guard (small now, growing fast)", {
-        "num_documents": 8_000_000,
-        "projected_num_documents": 200_000_000,
-        "embedding_dim": 768,
-        "similarity_metric": "cosine",
-
-        "needs_semantic_search": True,
-        "needs_text_search": True,
-
-        "filters_required": True,
-        "pure_semantic_search": False,
-        "selectivity": 0.25,
-
-        "recall_priority": "high",
-        "update_rate_per_sec": 25,
-        "query_rate_qps": 300,
-
-        "latency_slo_p50_ms": 40,
-        "latency_slo_p95_ms": 120,
-    })
-
-    # Scenario 3 — Pure text search, moderate scale
-    # Expected outcome: search only
-    _run_scenario("Pure text search (FTS only)", {
-        "num_documents": 50_000_000,
-        "projected_num_documents": 50_000_000,
-        "embedding_dim": 768,
-        "similarity_metric": "cosine",
-
-        "needs_semantic_search": False,
-        "needs_text_search": True,
-
-        "filters_required": True,
-        "pure_semantic_search": False,
-        "selectivity": 0.3,
-
-        "recall_priority": "high",
-        "update_rate_per_sec": 25,
-        "query_rate_qps": 300,
-
-        "latency_slo_p50_ms": 40,
-        "latency_slo_p95_ms": 120,
-    })
-
 
 if __name__ == "__main__":
     main()

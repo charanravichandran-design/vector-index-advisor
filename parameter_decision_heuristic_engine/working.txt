@@ -1,0 +1,248 @@
+import math
+
+RECALL_RANK = {"low": 0, "medium": 1, "high": 2, "very_high": 3}
+
+
+def compute_memory_pressure(ctx):
+    """
+    Ratio of raw FP32 vector memory to available budget.
+      < 1.0 → vectors fit in memory
+      = 1.0 → vectors exactly fill the budget
+      > 1.0 → vectors exceed budget (quantization needed)
+
+    Each vector = embedding_dim × 4 bytes (FP32).
+    When no budget is known, assumes a 32 GB baseline.
+    """
+    dim = ctx.get("embedding_dim", 768)
+    estimated_gb = (ctx["num_documents"] * dim * 4) / (1024 ** 3)
+
+    budget_per_node = ctx.get("memory_budget_per_node")
+    if budget_per_node is None or budget_per_node <= 0:
+        budget = 32  # conservative default
+    
+    num_nodes = ctx.get("num_index_nodes", 1)
+    per_node_vectors_gb = estimated_gb / num_nodes
+    pressure = per_node_vectors_gb / budget_per_node
+
+    return pressure
+
+def _best_pq_subquantizers(dim, target_m):
+    """
+    Find the largest valid M ≤ target_m such that:
+      1. dim % M == 0       (FAISS requirement: dim must divide evenly)
+      2. dim // M >= 4      (quality guard: each subquantizer needs
+                             enough floats to capture meaningful structure)
+
+    Example — dim=768, target_m=128:
+      128 → 768/128 = 6 floats each ✓  → returns 128
+
+    Example — dim=256, target_m=128:
+      128 → 256/128 = 2 floats each ✗ (< 4)
+       64 → 256/64  = 4 floats each ✓  → returns 64
+    """
+    for m in [128, 96, 64, 48, 32, 16, 8]:
+        if m <= target_m and dim % m == 0 and dim // m >= 4:
+            return m
+    return 8  # safe fallback
+
+def choose_quantization(ctx, memory_pressure):
+    """
+    None    → full precision FP32
+    SQ8     → 8-bit scalar quantization  (~4× compression)
+    SQ4     → 4-bit scalar quantization  (~8× compression, lower recall)
+    PQ{M}X8 → product quantization       (~24× for PQ128X8)
+    """
+    recall = RECALL_RANK.get(ctx["recall_priority"], 1)
+    dim = ctx.get("embedding_dim", 768)
+    updates = ctx.get("update_rate_per_sec", 0)
+
+    # Low pressure → no quantization needed
+    if memory_pressure < 0.7:
+        return None
+
+    # Moderate pressure → scalar quantization
+    # SQ8 preserves more recall than SQ4
+    if memory_pressure < 1.0:
+        return "SQ8" if recall >= 2 else "SQ4"
+
+    # High pressure → product quantization
+    # Exception: PQ codebook retraining is expensive under heavy writes.
+    # Fall back to SQ8 when updates exceed 100/sec.
+    if updates > 100:
+        return "SQ8"
+
+    # More subquantizers → less distortion → better recall
+    if recall >= 2:       # high / very_high
+        target_m = 128
+    elif recall == 1:     # medium
+        target_m = 64
+    else:                 # low
+        target_m = 32
+
+    m = _best_pq_subquantizers(dim, target_m)
+    return f"PQ{m}X8"
+
+def choose_persist_full_vector(ctx, memory_pressure, quantization):
+    """
+    When quantization is active, optionally store the original FP32 vector
+    alongside the compressed encoding.  Enables a two-phase search:
+      1. Fast approximate scan on quantized codes
+      2. Exact re-ranking on full vectors for the top candidates
+
+    Doubles vector memory, so only viable when budget allows it.
+    """
+    # No quantization → vectors are already full precision
+    if quantization is None:
+        return False
+
+    recall = RECALL_RANK.get(ctx["recall_priority"], 1)
+
+    # Persist only when recall matters (high/very_high)
+    # and budget can absorb the extra storage.
+    # At pressure 1.2, raw vectors are 20% over budget.
+    # PQ compresses ~24×, so PQ footprint ≈ 5% of budget.
+    # Adding full vectors back brings total to ≈ 125% of budget — tight but feasible.
+    # Above 1.2, the full-vector cost becomes prohibitive.
+    return recall >= 2 and memory_pressure < 1.2
+
+def choose_num_centroids(ctx):
+    """
+    IVF centroids (nlist).
+
+    More centroids → smaller clusters → faster per-probe scan
+    but more expensive centroid search during insert.
+
+    FAISS guidance: sqrt(N) for small datasets, 4–16×sqrt(N) for large.
+    """
+    n = ctx["num_documents"]
+    qps = ctx.get("query_rate_qps", 0)
+    updates = ctx.get("update_rate_per_sec", 0)
+
+    # Base: sqrt(N), scaled up for larger datasets
+    base = int(math.sqrt(n))
+    if n > 10_000_000:
+        base *= 4
+    elif n > 1_000_000:
+        base *= 2
+
+    # Decide which pressure dominates instead of multiplying both
+    qps_factor = min(1.0, qps / 500)
+    update_factor = min(1.0, updates / 200)
+
+    if qps_factor > update_factor:
+        # QPS dominates: more centroids → smaller clusters → faster queries
+        base = int(base * (1 + 0.3 * qps_factor))
+    else:
+        # Updates dominate: fewer centroids → cheaper inserts
+        base = int(base * (1 - 0.2 * update_factor))
+
+    # Minimum scales with dataset (not a hardcoded 1024)
+    min_centroids = max(16, int(math.sqrt(n) * 0.5))
+    return max(min_centroids, min(base, 65536))
+
+def choose_probes(ctx, centroids, quantization):
+    """
+    IVF nprobe: number of centroids to search at query time.
+
+    Strategy:
+      1. Recall sets the TARGET (how many probes we'd like)
+      2. Latency sets the CAP   (how many probes we can afford)
+      3. Result = min(target, cap)
+    """
+    recall = RECALL_RANK.get(ctx["recall_priority"], 1)
+    latency_p95 = ctx.get("latency_slo_p95_ms", 200)
+
+    # ── Recall-driven target ──
+    recall_multiplier = {0: 0.8, 1: 1.0, 2: 1.4, 3: 1.8}[recall]
+    target = int(math.sqrt(centroids) * recall_multiplier)
+
+    # PQ approximation error → need ~25% more probes to recover recall
+    if quantization and quantization.startswith("PQ"):
+        target = int(target * 1.25)
+
+    # ── Latency-derived cap (independent of recall) ──
+    # Tighter P95 → fewer probes allowed regardless of recall goal
+    if latency_p95 < 50:
+        cap = 64
+    elif latency_p95 < 100:
+        cap = 128
+    elif latency_p95 < 200:
+        cap = 256
+    else:
+        cap = 512
+
+    probes = min(target, cap)
+    return max(4, min(probes, centroids // 2))
+
+def choose_training_list(ctx, centroids):
+    """
+    Training samples for IVF centroids.
+    FAISS recommends 30–256 × centroids.  We use 100× as default.
+    """
+    updates = ctx.get("update_rate_per_sec", 0)
+    base = centroids * 100
+
+    # Reduce training set under heavy writes to lower retraining cost
+    if updates > 100:
+        base = int(base * 0.7)
+
+    # Floor at 30× centroids (FAISS minimum), ceiling at dataset size
+    return max(centroids * 30, min(base, ctx["num_documents"]))
+
+def choose_replicas(ctx, max_nodes=6):
+    """
+    Index replicas for throughput and availability.
+    """
+    qps = ctx.get("query_rate_qps", 0)
+    sla = ctx.get("availability_sla", "normal")
+
+    # Gradual: 1 replica per 500 QPS
+    # 0-500 → 1, 501-1000 → 2, 1001-1500 → 3, ...
+    replicas = max(1, math.ceil(qps / 500))
+
+    # Strict SLA → one extra replica for failover
+    if sla == "strict":
+        replicas += 1
+
+    return max(1, min(replicas, max_nodes - 1))
+
+def generate_base_vector_index_config(ctx):
+    """
+    Produce the full base config for a Hyperscale or Composite vector index.
+    """
+    memory_pressure = compute_memory_pressure(ctx)
+    quantization = choose_quantization(ctx, memory_pressure)
+    centroids = choose_num_centroids(ctx)
+
+    return {
+        "dimension": ctx["embedding_dim"],
+        "similarity_metric": ctx["similarity_metric"],
+        "quantization": quantization,
+        "persist_full_vector": choose_persist_full_vector(ctx, memory_pressure, quantization),
+        "num_centroids": centroids,
+        "probes": choose_probes(ctx, centroids, quantization),
+        "training_list": choose_training_list(ctx, centroids),
+        "replicas": choose_replicas(ctx),
+    }
+
+sample_ctx = {
+    "num_documents": 500_000_000,
+    "projected_num_documents": 500_000_000,
+    "embedding_dim": 768,
+    "similarity_metric": "cosine",
+
+    "query_rate_qps": 500,
+    "update_rate_per_sec": 100,
+    "recall_priority": "high",
+    "latency_slo_p50_ms": 40,
+    "latency_slo_p95_ms": 120,
+    "availability_sla": "normal",
+
+    "filters_present": False,
+    "selectivity_bucket": "none",
+    "pure_semantic_search": True,
+    "memory_budget_per_node": 32,
+    "num_index_nodes": 2
+}
+
+print(generate_base_vector_index_config(sample_ctx))
