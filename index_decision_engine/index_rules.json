@@ -2,40 +2,51 @@
   "rules": [
 
     {
-      "id": "eliminate_search_over_100m_docs",
-      "description": "Search vector index does not scale beyond 100M documents",
-      "condition": {
-        "field": "num_documents",
-        "operator": ">",
-        "value": 100000000
-      },
-      "action": {
-        "type": "eliminate",
-        "index": "search"
-      }
+      "id": "_phase_1",
+      "_comment": "======== PHASE 1: CAPABILITY ELIMINATION — Binary constraints: can the index physically serve this workload? ========"
     },
 
     {
-      "id": "pure_vector_no_composite",
-      "description": "Composite index unnecessary for pure vector workloads",
+      "id": "text_only_remove_non_search",
+      "phase": 1,
+      "description": "Pure FTS workload: only the search index can serve full-text search. Hyperscale, composite, and hybrid all lack standalone FTS capability.",
       "condition": {
-        "field": "pure_semantic_search",
+        "all": [
+          {"field": "needs_text_search", "operator": "==", "value": true},
+          {"field": "needs_semantic_search", "operator": "==", "value": false}
+        ]
+      },
+      "actions": [
+        {"type": "eliminate", "index": "hyperscale"},
+        {"type": "eliminate", "index": "composite"},
+        {"type": "eliminate", "index": "hybrid"}
+      ]
+    },
+
+    {
+      "id": "no_text_search_remove_search_and_hybrid",
+      "phase": 1,
+      "description": "No FTS needed: search index and hybrid (which exists for FTS+vector) are unnecessary. Hyperscale and composite handle pure vector workloads.",
+      "condition": {
+        "field": "needs_text_search",
         "operator": "==",
-        "value": true
+        "value": false
       },
-      "action": {
-        "type": "eliminate",
-        "index": "composite"
-      }
+      "actions": [
+        {"type": "eliminate", "index": "search"},
+        {"type": "eliminate", "index": "hybrid"}
+      ]
     },
 
     {
-      "id": "small_scale_remove_hyperscale_and_composite",
-      "description": "Hyperscale and Composite are overkill for workloads under 1M documents",
+      "id": "fts_plus_semantic_remove_standalone_indexes",
+      "phase": 1,
+      "description": "Both FTS and semantic search needed: standalone hyperscale and composite cannot serve FTS. Only search (both capabilities at small scale) or hybrid (hyperscale for vectors + search for FTS) can satisfy both requirements.",
       "condition": {
-        "field": "num_documents",
-        "operator": "<",
-        "value": 1000000
+        "all": [
+          {"field": "needs_text_search", "operator": "==", "value": true},
+          {"field": "needs_semantic_search", "operator": "==", "value": true}
+        ]
       },
       "actions": [
         {"type": "eliminate", "index": "hyperscale"},
@@ -44,53 +55,9 @@
     },
 
     {
-      "id": "no_text_search_remove_search",
-      "description": "Search index not required if no text-based search is needed",
-      "condition": {
-        "field": "needs_text_search",
-        "operator": "==",
-        "value": false
-      },
-      "action": {
-        "type": "eliminate",
-        "index": "search"
-      }
-    },
-
-    {
-      "id": "semantic_text_small_scale_remove_hyperscale",
-      "description": "Hyperscale inefficient for semantic + text workloads under 10M docs",
-      "condition": {
-        "all": [
-          {"field": "needs_text_search", "operator": "==", "value": true},
-          {"field": "needs_semantic_search", "operator": "==", "value": true},
-          {"field": "num_documents", "operator": "<=", "value": 10000000}
-        ]
-      },
-      "action": {
-        "type": "eliminate",
-        "index": "hyperscale"
-      }
-    },
-
-    {
-      "id": "filters_low_selectivity_remove_hyperscale",
-      "description": "Hyperscale underperforms with filters at low selectivity",
-      "condition": {
-        "all": [
-          {"field": "filters_required", "operator": "==", "value": true},
-          {"field": "selectivity", "operator": "<", "value": 0.3}
-        ]
-      },
-      "action": {
-        "type": "eliminate",
-        "index": "hyperscale"
-      }
-    },
-
-    {
       "id": "no_filters_remove_composite",
-      "description": "Composite index unnecessary if no filters are required",
+      "phase": 1,
+      "description": "No filtering required: composite's sole advantage (GSI pre-filtering) provides zero benefit. Hyperscale can still use INCLUDE labels for optional lightweight filtering without GSI cost.",
       "condition": {
         "field": "filters_required",
         "operator": "==",
@@ -103,23 +70,137 @@
     },
 
     {
-      "id": "text_only_remove_hyperscale_composite",
-      "description": "Hyperscale index provides no benefit for pure text search workloads",
+      "id": "_phase_2",
+      "_comment": "======== PHASE 2: SCALE + GROWTH ELIMINATION — Current AND projected scale. Search vector search tops out ~100M; search FTS scales to billions. ========"
+    },
+
+    {
+      "id": "eliminate_search_current_scale_over_100m",
+      "phase": 2,
+      "description": "Search index vector search cannot handle >100M vectors today. FTS on search scales fine, but vector search does not.",
+      "condition": {
+        "field": "num_documents",
+        "operator": ">",
+        "value": 100000000
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "search"
+      }
+    },
+
+    {
+      "id": "eliminate_search_projected_scale_over_100m",
+      "phase": 2,
+      "description": "Projected vector count exceeds search index vector ceiling. Starting with search means a painful migration later (search -> others is very hard). Future-proof now.",
+      "condition": {
+        "field": "projected_num_documents",
+        "operator": ">",
+        "value": 100000000
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "search"
+      }
+    },
+
+    {
+      "id": "small_scale_no_growth_remove_heavy_indexes",
+      "phase": 2,
+      "description": "Truly small workload (<1M) with confirmed no growth: hyperscale and hybrid are overkill (specialized heavy infrastructure). Composite is kept because it is a standard GSI+vector index that works fine at any scale and serves as the fallback when search is not viable (e.g., no FTS needed).",
       "condition": {
         "all": [
-          {"field": "needs_text_search", "operator": "==", "value": true},
-          {"field": "needs_semantic_search", "operator": "==", "value": false}
+          {"field": "num_documents", "operator": "<", "value": 1000000},
+          {"field": "projected_num_documents", "operator": "<", "value": 1000000}
         ]
       },
       "actions": [
         {"type": "eliminate", "index": "hyperscale"},
-        {"type": "eliminate", "index": "composite"}
+        {"type": "eliminate", "index": "hybrid"}
       ]
+    },
+    
+    {
+      "id": "small_stable_scale_remove_hybrid",
+      "phase": 2,
+      "description": "Scale is and will remain <10M: operational complexity of running two indexes (hybrid) is not justified. Search or composite can handle it alone.",
+      "condition": {
+        "all": [
+          {"field": "num_documents", "operator": "<", "value": 10000000},
+          {"field": "projected_num_documents", "operator": "<", "value": 10000000}
+        ]
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "hybrid"
+      }
+    },
+
+    {
+      "id": "fts_plus_growth_remove_search_standalone",
+      "phase": 2,
+      "description": "Needs FTS + semantic AND projected >100M: billion-scale text search is normal but billion-scale vector search is hard on search index. Must plan for hybrid from the start.",
+      "condition": {
+        "all": [
+          {"field": "needs_text_search", "operator": "==", "value": true},
+          {"field": "needs_semantic_search", "operator": "==", "value": true},
+          {"field": "projected_num_documents", "operator": ">", "value": 100000000}
+        ]
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "search"
+      }
+    },
+
+    {
+      "id": "_phase_3",
+      "_comment": "======== PHASE 3: MIGRATION GUARD — Asymmetric migration cost: hyperscale <-> composite is easy, search -> others is very hard. ========"
+    },
+
+    {
+      "id": "migration_guard_search_with_growth",
+      "phase": 3,
+      "description": "Current scale fits search (<100M) but projected growth >50M means client will likely outgrow search vector ceiling. Since migrating FROM search is much harder than between hyperscale/composite, avoid search-only now. Hybrid survives as the FTS-capable alternative.",
+      "condition": {
+        "all": [
+          {"field": "needs_text_search", "operator": "==", "value": true},
+          {"field": "needs_semantic_search", "operator": "==", "value": true},
+          {"field": "projected_num_documents", "operator": ">", "value": 50000000},
+          {"field": "num_documents", "operator": "<", "value": 100000000}
+        ]
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "search"
+      }
+    },
+
+    {
+      "id": "_phase_4",
+      "_comment": "======== PHASE 4: SELECTIVITY ELIMINATION — Hyperscale INCLUDE labels vs Composite GSI pre-filter. Deliberately late: most nuanced trade-off. Gray zone 0.2-0.3 lets both survive. ========"
+    },
+
+    {
+      "id": "filters_low_selectivity_remove_hyperscale",
+      "phase": 4,
+      "description": "Filters return <20% of data: composite GSI pre-filter eliminates 80%+ of ANN work. Hyperscale global search with labels wastes compute on vectors that will be filtered out. Threshold per docs: selectivity <20% -> composite.",
+      "condition": {
+        "all": [
+          {"field": "filters_required", "operator": "==", "value": true},
+          {"field": "selectivity", "operator": "<", "value": 0.2}
+        ]
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "hyperscale"
+      }
     },
 
     {
       "id": "filters_high_selectivity_remove_composite",
-      "description": "Composite index inefficient for highly selective filtered queries",
+      "phase": 4,
+      "description": "Selectivity >30%: GSI pre-filter does not reduce enough data to justify the extra hop. Hyperscale direct ANN + INCLUDE label filtering is faster and simpler.",
       "condition": {
         "field": "selectivity",
         "operator": ">",
@@ -128,6 +209,26 @@
       "action": {
         "type": "eliminate",
         "index": "composite"
+      }
+    },
+
+    {
+      "id": "_phase_6",
+      "_comment": "======== PHASE 5: SOFT PREFERENCE — Tie-breaking when multiple candidates survive all hard eliminations. ========"
+    },
+
+    {
+      "id": "low_recall_priority_remove_hyperscale",
+      "phase": 5,
+      "description": "Recall priority is low: hyperscale's higher cost and complexity are unjustified. Composite or search are more cost-effective.",
+      "condition": {
+        "field": "recall_priority",
+        "operator": "==",
+        "value": "low"
+      },
+      "action": {
+        "type": "eliminate",
+        "index": "hyperscale"
       }
     }
 
